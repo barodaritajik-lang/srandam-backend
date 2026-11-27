@@ -176,7 +176,7 @@ fun postToJson(post: Post): String {
 
 fun main() {
     val server = HttpServer.create(
-        InetSocketAddress("0.0.0.0", 8080),
+        InetSocketAddress("0.0.0.0", System.getenv("PORT")?.toIntOrNull() ?: 8080),
         0
     )
 
