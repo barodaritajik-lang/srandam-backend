@@ -1,293 +1,149 @@
-
 import com.sun.net.httpserver.HttpServer
 import com.sun.net.httpserver.HttpExchange
+import org.json.JSONObject
+import org.json.JSONArray
 import java.net.InetSocketAddress
-import java.io.File
-import java.util.Base64
+import java.net.URI
+import java.net.URLDecoder
+import java.nio.charset.StandardCharsets
+import java.sql.DriverManager
+import java.sql.Connection
 import java.util.UUID
 import java.util.concurrent.Executors
 
-data class Post(
-    val id: String,
-    val user: String,
-    val text: String,
-    val createdAt: Long
-)
+object Database {
+    private val rawUrl = System.getenv("DATABASE_URL")
+        ?: error("DATABASE_URL environment variable missing")
 
-object PostStorage {
-    private val file = File("backend/posts.db")
+    private fun connection(): Connection {
+        val uri = URI(rawUrl.replace("postgres://", "postgresql://"))
+        val user = URLDecoder.decode(uri.userInfo.substringBefore(":"), "UTF-8")
+        val pass = URLDecoder.decode(uri.userInfo.substringAfter(":", ""), "UTF-8")
+        val jdbcUrl = "jdbc:postgresql://${uri.host}:${uri.port}${uri.path}?sslmode=require"
+        return DriverManager.getConnection(jdbcUrl, user, pass)
+    }
 
-    @Synchronized
-    fun getAll(): List<Post> {
-        if (!file.exists()) return emptyList()
-
-        return file.readLines().mapNotNull { line ->
-            try {
-                val parts = line.split("|")
-                if (parts.size != 4) return@mapNotNull null
-
-                fun decode(value: String): String {
-                    return String(
-                        Base64.getUrlDecoder().decode(value),
-                        Charsets.UTF_8
+    fun init() {
+        connection().use { conn ->
+            conn.createStatement().use { st ->
+                st.execute("""
+                    CREATE TABLE IF NOT EXISTS posts (
+                        id TEXT PRIMARY KEY,
+                        username TEXT NOT NULL,
+                        content TEXT NOT NULL,
+                        created_at BIGINT NOT NULL
                     )
-                }
-
-                Post(
-                    decode(parts[0]),
-                    decode(parts[1]),
-                    decode(parts[2]),
-                    parts[3].toLong()
-                )
-            } catch (_: Exception) {
-                null
+                """.trimIndent())
             }
-        }.sortedByDescending { it.createdAt }
-    }
-
-    @Synchronized
-    fun add(post: Post) {
-        file.parentFile?.mkdirs()
-
-        fun encode(value: String): String {
-            return Base64.getUrlEncoder()
-                .withoutPadding()
-                .encodeToString(value.toByteArray(Charsets.UTF_8))
         }
-
-        file.appendText(
-            "${encode(post.id)}|" +
-            "${encode(post.user)}|" +
-            "${encode(post.text)}|" +
-            "${post.createdAt}\n"
-        )
+        println("PostgreSQL database ready")
     }
-}
 
-fun jsonEscape(value: String): String {
-    return buildString {
-        for (char in value) {
-            when (char) {
-                '"' -> append("\\\"")
-                '\\' -> append("\\\\")
-                '\n' -> append("\\n")
-                '\r' -> append("\\r")
-                '\t' -> append("\\t")
-                else -> {
-                    if (char.code < 32) {
-                        append("\\u%04x".format(char.code))
-                    } else {
-                        append(char)
+    fun getPosts(): JSONArray {
+        val result = JSONArray()
+        connection().use { conn ->
+            conn.prepareStatement(
+                "SELECT id, username, content, created_at FROM posts ORDER BY created_at DESC"
+            ).use { st ->
+                st.executeQuery().use { rs ->
+                    while (rs.next()) {
+                        result.put(JSONObject()
+                            .put("id", rs.getString("id"))
+                            .put("user", rs.getString("username"))
+                            .put("text", rs.getString("content"))
+                            .put("createdAt", rs.getLong("created_at")))
                     }
                 }
             }
         }
-    }
-}
-
-fun getJsonString(json: String, key: String): String? {
-    val keyPosition = json.indexOf("\"$key\"")
-    if (keyPosition < 0) return null
-
-    var position = json.indexOf(':', keyPosition)
-    if (position < 0) return null
-    position++
-
-    while (position < json.length && json[position].isWhitespace()) {
-        position++
+        return result
     }
 
-    if (position >= json.length || json[position] != '"') return null
-    position++
+    fun addPost(user: String, text: String): JSONObject {
+        val id = UUID.randomUUID().toString()
+        val time = System.currentTimeMillis()
 
-    val result = StringBuilder()
-
-    while (position < json.length) {
-        val char = json[position++]
-
-        when (char) {
-            '"' -> return result.toString()
-
-            '\\' -> {
-                if (position >= json.length) return null
-
-                when (val escaped = json[position++]) {
-                    '"' -> result.append('"')
-                    '\\' -> result.append('\\')
-                    '/' -> result.append('/')
-                    'n' -> result.append('\n')
-                    'r' -> result.append('\r')
-                    't' -> result.append('\t')
-                    'b' -> result.append('\b')
-                    'f' -> result.append('\u000C')
-                    'u' -> {
-                        if (position + 4 > json.length) return null
-                        val code = json.substring(position, position + 4)
-                            .toIntOrNull(16) ?: return null
-                        result.append(code.toChar())
-                        position += 4
-                    }
-                    else -> result.append(escaped)
-                }
+        connection().use { conn ->
+            conn.prepareStatement(
+                "INSERT INTO posts (id, username, content, created_at) VALUES (?, ?, ?, ?)"
+            ).use { st ->
+                st.setString(1, id)
+                st.setString(2, user)
+                st.setString(3, text)
+                st.setLong(4, time)
+                st.executeUpdate()
             }
-
-            else -> result.append(char)
         }
-    }
 
-    return null
+        return JSONObject()
+            .put("id", id)
+            .put("user", user)
+            .put("text", text)
+            .put("createdAt", time)
+    }
 }
 
-fun send(
-    exchange: HttpExchange,
-    status: Int,
-    body: String
-) {
-    val bytes = body.toByteArray(Charsets.UTF_8)
-
-    exchange.responseHeaders.set(
-        "Content-Type",
-        "application/json; charset=utf-8"
-    )
+fun send(exchange: HttpExchange, code: Int, body: String) {
+    exchange.responseHeaders.set("Content-Type", "application/json; charset=utf-8")
     exchange.responseHeaders.set("Access-Control-Allow-Origin", "*")
-    exchange.responseHeaders.set(
-        "Access-Control-Allow-Methods",
-        "GET, POST, OPTIONS"
-    )
-    exchange.responseHeaders.set(
-        "Access-Control-Allow-Headers",
-        "Content-Type"
-    )
-
-    exchange.sendResponseHeaders(status, bytes.size.toLong())
+    exchange.responseHeaders.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+    exchange.responseHeaders.set("Access-Control-Allow-Headers", "Content-Type")
+    val bytes = body.toByteArray(StandardCharsets.UTF_8)
+    exchange.sendResponseHeaders(code, bytes.size.toLong())
     exchange.responseBody.use { it.write(bytes) }
 }
 
-fun postToJson(post: Post): String {
-    return """
-        {
-          "id":"${jsonEscape(post.id)}",
-          "user":"${jsonEscape(post.user)}",
-          "text":"${jsonEscape(post.text)}",
-          "createdAt":${post.createdAt}
-        }
-    """.trimIndent()
-}
-
 fun main() {
-    val server = HttpServer.create(
-        InetSocketAddress("0.0.0.0", System.getenv("PORT")?.toIntOrNull() ?: 8080),
-        0
-    )
+    Database.init()
 
-    server.executor = Executors.newCachedThreadPool()
+    val port = System.getenv("PORT")?.toIntOrNull() ?: 8080
+    val server = HttpServer.create(InetSocketAddress("0.0.0.0", port), 0)
+    server.executor = Executors.newFixedThreadPool(8)
 
     server.createContext("/") { exchange ->
         try {
-            val path = exchange.requestURI.path
-            val method = exchange.requestMethod
-
-            if (method == "OPTIONS") {
-                send(exchange, 200, """{"ok":true}""")
+            if (exchange.requestMethod == "OPTIONS") {
+                send(exchange, 204, "")
                 return@createContext
             }
 
-            when {
-                path == "/health" && method == "GET" -> {
-                    send(
-                        exchange,
-                        200,
-                        """{"status":"online","project":"SRANDAM"}"""
-                    )
-                }
+            when (exchange.requestURI.path) {
+                "/health" -> send(exchange, 200,
+                    JSONObject().put("status", "online").put("project", "SRANDAM").toString())
 
-                path == "/posts" && method == "GET" -> {
-                    val posts = PostStorage.getAll()
-                    val result = posts.joinToString(",") {
-                        postToJson(it)
+                "/posts" -> {
+                    if (exchange.requestMethod == "GET") {
+                        val posts = Database.getPosts()
+                        send(exchange, 200, JSONObject()
+                            .put("count", posts.length())
+                            .put("posts", posts).toString())
+                    } else if (exchange.requestMethod == "POST") {
+                        val body = exchange.requestBody.bufferedReader().readText()
+                        val json = JSONObject(body)
+                        val user = json.optString("user", "user").trim()
+                        val text = json.optString("text", "").trim()
+
+                        if (text.isEmpty()) {
+                            send(exchange, 400, JSONObject().put("error", "Post text is empty").toString())
+                        } else {
+                            val post = Database.addPost(user, text)
+                            send(exchange, 201, JSONObject()
+                                .put("success", true)
+                                .put("post", post).toString())
+                        }
+                    } else {
+                        send(exchange, 405, JSONObject().put("error", "Method not allowed").toString())
                     }
-
-                    send(
-                        exchange,
-                        200,
-                        """{"posts":[$result],"count":${posts.size}}"""
-                    )
                 }
 
-                path == "/posts" && method == "POST" -> {
-                    val body = exchange.requestBody
-                        .bufferedReader(Charsets.UTF_8)
-                        .use { it.readText() }
-
-                    val user = getJsonString(body, "user")
-                        ?.trim()
-                        ?.takeIf { it.isNotEmpty() }
-                        ?: "Guest"
-
-                    val content = getJsonString(body, "text")
-                        ?.trim()
-
-                    if (content.isNullOrEmpty()) {
-                        send(
-                            exchange,
-                            400,
-                            """{"error":"Post matni bo'sh"}"""
-                        )
-                        return@createContext
-                    }
-
-                    if (content.length > 5000) {
-                        send(
-                            exchange,
-                            400,
-                            """{"error":"Post 5000 belgidan oshmasin"}"""
-                        )
-                        return@createContext
-                    }
-
-                    val post = Post(
-                        id = UUID.randomUUID().toString(),
-                        user = user,
-                        text = content,
-                        createdAt = System.currentTimeMillis()
-                    )
-
-                    PostStorage.add(post)
-
-                    send(
-                        exchange,
-                        201,
-                        """{"success":true,"post":${postToJson(post)}}"""
-                    )
-                }
-
-                else -> {
-                    send(
-                        exchange,
-                        404,
-                        """{"error":"Endpoint topilmadi"}"""
-                    )
-                }
+                else -> send(exchange, 404, JSONObject().put("error", "Not found").toString())
             }
-        } catch (error: Exception) {
-            send(
-                exchange,
-                500,
-                """{"error":"Server xatosi"}"""
-            )
-            println("Xatolik: ${error.message}")
+        } catch (e: Exception) {
+            e.printStackTrace()
+            send(exchange, 500, JSONObject().put("error", "Server error").toString())
         }
     }
 
     server.start()
-
-    println("================================")
-    println("       SRANDAM SERVER")
-    println("================================")
-    println("Holat: ONLINE")
-    println("Port: 8080")
-    println("Health: http://127.0.0.1:8080/health")
-    println("Posts:  http://127.0.0.1:8080/posts")
-    println("Server ishlayapti...")
+    println("SRANDAM backend started on port $port")
 }
-

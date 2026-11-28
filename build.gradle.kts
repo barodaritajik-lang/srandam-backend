@@ -8,6 +8,11 @@ repositories {
     mavenCentral()
 }
 
+dependencies {
+    implementation("org.postgresql:postgresql:42.7.5")
+    implementation("org.json:json:20240303")
+}
+
 kotlin {
     jvmToolchain(17)
 }
@@ -20,4 +25,5 @@ tasks.shadowJar {
     archiveBaseName.set("srandam-backend")
     archiveClassifier.set("")
     archiveVersion.set("")
+    mergeServiceFiles()
 }
