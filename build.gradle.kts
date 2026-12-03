@@ -1,7 +1,6 @@
 plugins {
     kotlin("jvm") version "2.0.21"
-    id("com.github.johnrengelman.shadow") version "8.1.1"
-    application
+    id("com.gradleup.shadow") version "9.6.1"
 }
 
 repositories {
@@ -14,11 +13,7 @@ dependencies {
 }
 
 kotlin {
-    jvmToolchain(17)
-}
-
-application {
-    mainClass.set("ServerKt")
+    jvmToolchain(21)
 }
 
 tasks.shadowJar {
@@ -26,4 +21,8 @@ tasks.shadowJar {
     archiveClassifier.set("")
     archiveVersion.set("")
     mergeServiceFiles()
+
+    manifest {
+        attributes["Main-Class"] = "ServerKt"
+    }
 }

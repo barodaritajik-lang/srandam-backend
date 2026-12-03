@@ -5,11 +5,15 @@ import org.json.JSONArray
 import java.net.InetSocketAddress
 import java.net.URI
 import java.net.URLDecoder
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
 import java.nio.charset.StandardCharsets
 import java.sql.DriverManager
 import java.sql.Connection
 import java.util.UUID
 import java.util.concurrent.Executors
+import java.time.Duration
 
 object Database {
     private val rawUrl = System.getenv("DATABASE_URL")
@@ -83,12 +87,88 @@ object Database {
     }
 }
 
+object RemAI {
+    private val client = HttpClient.newBuilder()
+        .connectTimeout(Duration.ofSeconds(20))
+        .build()
+
+    fun chat(message: String, language: String): String {
+        val apiKey = System.getenv("GEMINI_API_KEY")
+            ?: throw IllegalStateException("GEMINI_API_KEY_NOT_CONFIGURED")
+
+        val lang = if (language == "ru") "Russian" else "Uzbek"
+
+        val requestBody = JSONObject()
+            .put("systemInstruction", JSONObject()
+                .put("parts", JSONArray().put(JSONObject()
+                    .put("text", """
+                        You are REM, a friendly and intelligent female AI assistant.
+                        You are part of the REM Android application.
+                        Reply in $lang.
+                        Be helpful, warm, clear and natural.
+                        Do not claim to perform actions you cannot perform.
+                        Keep answers concise unless the user asks for detail.
+                    """.trimIndent()))))
+            .put("contents", JSONArray().put(JSONObject()
+                .put("role", "user")
+                .put("parts", JSONArray().put(JSONObject()
+                    .put("text", message)))))
+
+        val request = HttpRequest.newBuilder()
+            .uri(URI.create(
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+            ))
+            .timeout(Duration.ofSeconds(90))
+            .header("Content-Type", "application/json")
+            .header("x-goog-api-key", apiKey)
+            .POST(HttpRequest.BodyPublishers.ofString(requestBody.toString()))
+            .build()
+
+        val response = client.send(
+            request,
+            HttpResponse.BodyHandlers.ofString()
+        )
+
+        if (response.statusCode() !in 200..299) {
+            throw RuntimeException("Gemini API error: HTTP ${response.statusCode()}")
+        }
+
+        val json = JSONObject(response.body())
+        val candidates = json.optJSONArray("candidates")
+            ?: throw RuntimeException("Gemini returned no response")
+
+        val content = candidates.optJSONObject(0)
+            ?.optJSONObject("content")
+            ?: throw RuntimeException("Empty Gemini response")
+
+        val parts = content.optJSONArray("parts")
+            ?: throw RuntimeException("Empty Gemini response")
+
+        val answer = StringBuilder()
+        for (i in 0 until parts.length()) {
+            answer.append(parts.optJSONObject(i)?.optString("text", "") ?: "")
+        }
+
+        return answer.toString().trim().ifEmpty {
+            throw RuntimeException("Empty Gemini answer")
+        }
+    }
+}
+
 fun send(exchange: HttpExchange, code: Int, body: String) {
     exchange.responseHeaders.set("Content-Type", "application/json; charset=utf-8")
     exchange.responseHeaders.set("Access-Control-Allow-Origin", "*")
     exchange.responseHeaders.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
     exchange.responseHeaders.set("Access-Control-Allow-Headers", "Content-Type")
+
     val bytes = body.toByteArray(StandardCharsets.UTF_8)
+
+    if (code == 204) {
+        exchange.sendResponseHeaders(code, -1)
+        exchange.close()
+        return
+    }
+
     exchange.sendResponseHeaders(code, bytes.size.toLong())
     exchange.responseBody.use { it.write(bytes) }
 }
@@ -108,8 +188,13 @@ fun main() {
             }
 
             when (exchange.requestURI.path) {
-                "/health" -> send(exchange, 200,
-                    JSONObject().put("status", "online").put("project", "SRANDAM").toString())
+                "/health" -> {
+                    send(exchange, 200,
+                        JSONObject()
+                            .put("status", "online")
+                            .put("project", "SRANDAM")
+                            .toString())
+                }
 
                 "/posts" -> {
                     if (exchange.requestMethod == "GET") {
@@ -124,7 +209,8 @@ fun main() {
                         val text = json.optString("text", "").trim()
 
                         if (text.isEmpty()) {
-                            send(exchange, 400, JSONObject().put("error", "Post text is empty").toString())
+                            send(exchange, 400,
+                                JSONObject().put("error", "Post text is empty").toString())
                         } else {
                             val post = Database.addPost(user, text)
                             send(exchange, 201, JSONObject()
@@ -132,15 +218,55 @@ fun main() {
                                 .put("post", post).toString())
                         }
                     } else {
-                        send(exchange, 405, JSONObject().put("error", "Method not allowed").toString())
+                        send(exchange, 405,
+                            JSONObject().put("error", "Method not allowed").toString())
                     }
                 }
 
-                else -> send(exchange, 404, JSONObject().put("error", "Not found").toString())
+                "/rem/chat" -> {
+                    if (exchange.requestMethod != "POST") {
+                        send(exchange, 405,
+                            JSONObject().put("error", "POST required").toString())
+                    } else {
+                        val body = exchange.requestBody.bufferedReader().readText()
+                        val json = JSONObject(body)
+
+                        val message = json.optString("message", "").trim()
+                        val language = json.optString("language", "uz")
+
+                        if (message.isEmpty()) {
+                            send(exchange, 400,
+                                JSONObject().put("error", "Message is empty").toString())
+                        } else if (message.length > 4000) {
+                            send(exchange, 413,
+                                JSONObject().put("error", "Message is too long").toString())
+                        } else {
+                            try {
+                                val answer = RemAI.chat(message, language)
+                                send(exchange, 200, JSONObject()
+                                    .put("success", true)
+                                    .put("answer", answer).toString())
+                            } catch (e: IllegalStateException) {
+                                send(exchange, 503, JSONObject()
+                                    .put("error", "AI key is not configured on server")
+                                    .toString())
+                            } catch (e: Exception) {
+                                e.printStackTrace()
+                                send(exchange, 502, JSONObject()
+                                    .put("error", "AI service temporarily unavailable")
+                                    .toString())
+                            }
+                        }
+                    }
+                }
+
+                else -> send(exchange, 404,
+                    JSONObject().put("error", "Not found").toString())
             }
         } catch (e: Exception) {
             e.printStackTrace()
-            send(exchange, 500, JSONObject().put("error", "Server error").toString())
+            send(exchange, 500,
+                JSONObject().put("error", "Server error").toString())
         }
     }
 

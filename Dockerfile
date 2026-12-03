@@ -1,16 +1,14 @@
-FROM gradle:8.10.2-jdk17 AS build
+FROM gradle:9.6.0-jdk21 AS build
 
 WORKDIR /app
 
 COPY settings.gradle.kts .
 COPY build.gradle.kts .
-COPY Server.kt .
+COPY src ./src
 
-RUN mkdir -p src/main/kotlin
-RUN cp Server.kt src/main/kotlin/Server.kt
 RUN gradle shadowJar --no-daemon
 
-FROM eclipse-temurin:17-jre
+FROM eclipse-temurin:21-jre
 
 WORKDIR /app
 
